@@ -18,6 +18,7 @@ interface PendingBalancesWorkbenchProps {
 }
 
 type ArrivalFilter = "all" | "arrived";
+type BalanceFilter = "pending" | "paid" | "all";
 
 interface OrdersApiPayload {
   orders?: DashboardOrder[];
@@ -65,6 +66,12 @@ interface MessageCopyStatus {
 
 const numberFormatter = new Intl.NumberFormat("es-CO");
 const printLogoUrl = "/brand/fershop-logo-print.png";
+const orderDateKeyFormatter = new Intl.DateTimeFormat("en-CA", {
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  timeZone: "America/Bogota",
+});
 
 function waitForNextFrame() {
   return new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
@@ -128,6 +135,62 @@ function filterOrdersByArrival(orders: DashboardOrder[], filter: ArrivalFilter) 
   return filter === "arrived"
     ? orders.filter((order) => getOrderArrivalProgress(order).arrivedUnits > 0)
     : orders;
+}
+
+function filterOrdersByBalance(orders: DashboardOrder[], filter: BalanceFilter) {
+  if (filter === "all") {
+    return orders;
+  }
+
+  return orders.filter((order) => {
+    const hasPendingBalance = getOrderOutstandingCop(order) > 0;
+    return filter === "pending" ? hasPendingBalance : !hasPendingBalance;
+  });
+}
+
+function getOrderDateKey(iso: string) {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
+
+  const parts = orderDateKeyFormatter.formatToParts(date);
+  const year = parts.find((part) => part.type === "year")?.value;
+  const month = parts.find((part) => part.type === "month")?.value;
+  const day = parts.find((part) => part.type === "day")?.value;
+  return year && month && day ? `${year}-${month}-${day}` : "";
+}
+
+function filterOrdersByDateRange(
+  orders: DashboardOrder[],
+  dateFrom: string,
+  dateTo: string
+) {
+  if (!dateFrom && !dateTo) {
+    return orders;
+  }
+
+  return orders.filter((order) => {
+    const orderDate = getOrderDateKey(order.createdAtIso);
+    if (!orderDate) {
+      return false;
+    }
+    return (!dateFrom || orderDate >= dateFrom) && (!dateTo || orderDate <= dateTo);
+  });
+}
+
+function filterReportOrders(
+  orders: DashboardOrder[],
+  balanceFilter: BalanceFilter,
+  arrivalFilter: ArrivalFilter,
+  dateFrom: string,
+  dateTo: string
+) {
+  return filterOrdersByDateRange(
+    filterOrdersByBalance(filterOrdersByArrival(orders, arrivalFilter), balanceFilter),
+    dateFrom,
+    dateTo
+  );
 }
 
 function getCustomerKey(order: DashboardOrder) {
@@ -250,10 +313,16 @@ function buildArrivalWhatsAppMessage(
       "",
       `Tu producto *${item.productName}* del pedido *${orderId}* ya llego a Colombia.`,
       `Cantidad: ${numberFormatter.format(item.quantity)}`,
-      `Saldo pendiente: *${formatCop(customer.pendingCop)}*`,
-      "Metodo de pago: *Nequi o llave - 3045720023*",
+      customer.pendingCop > 0
+        ? `Saldo pendiente: *${formatCop(customer.pendingCop)}*`
+        : "Tu compra se encuentra pagada en su totalidad.",
+      ...(customer.pendingCop > 0
+        ? ["Metodo de pago: *Nequi o llave - 3045720023*"]
+        : []),
       "",
-      "Cuando realices el pago, envianos el comprobante para coordinar la entrega.",
+      customer.pendingCop > 0
+        ? "Cuando realices el pago, envianos el comprobante para coordinar la entrega."
+        : "Escribenos para coordinar la entrega.",
       "",
       "Gracias por comprar en *FerShop USA*.",
     ].join("\n");
@@ -273,12 +342,18 @@ function buildArrivalWhatsAppMessage(
     heading,
     ...productLines,
     "",
-    `Saldo pendiente: *${formatCop(customer.pendingCop)}*`,
-    "Metodo de pago: *Nequi o llave - 3045720023*",
+    customer.pendingCop > 0
+      ? `Saldo pendiente: *${formatCop(customer.pendingCop)}*`
+      : "Tu compra se encuentra pagada en su totalidad.",
+    ...(customer.pendingCop > 0
+      ? ["Metodo de pago: *Nequi o llave - 3045720023*"]
+      : []),
     ...(includesAllProducts
       ? ["Te adjuntamos tu estado de cuenta con el detalle completo de la compra."]
       : []),
-    "Cuando realices el pago, envianos el comprobante para coordinar la entrega.",
+    customer.pendingCop > 0
+      ? "Cuando realices el pago, envianos el comprobante para coordinar la entrega."
+      : "Escribenos para coordinar la entrega.",
     "",
     "Gracias por comprar en *FerShop USA*.",
   ].join("\n");
@@ -302,15 +377,11 @@ function formatReportDate(date = new Date()) {
   }).format(date);
 }
 
-function groupPendingCustomers(orders: DashboardOrder[]) {
+function groupCustomers(orders: DashboardOrder[]) {
   const customers = new Map<string, PendingCustomer>();
 
   orders.forEach((order) => {
     const pendingCop = getOrderOutstandingCop(order);
-    if (pendingCop <= 0) {
-      return;
-    }
-
     const key = getCustomerKey(order);
     const paidCop = getOrderPaidCop(order);
     const customer = customers.get(key);
@@ -348,7 +419,16 @@ function groupPendingCustomers(orders: DashboardOrder[]) {
         (left, right) => Date.parse(right.createdAtIso) - Date.parse(left.createdAtIso)
       ),
     }))
-    .sort((left, right) => right.pendingCop - left.pendingCop);
+    .sort((left, right) => {
+      const pendingComparison = right.pendingCop - left.pendingCop;
+      if (pendingComparison) {
+        return pendingComparison;
+      }
+
+      const leftLatestOrder = Date.parse(left.orders[0]?.createdAtIso ?? "") || 0;
+      const rightLatestOrder = Date.parse(right.orders[0]?.createdAtIso ?? "") || 0;
+      return rightLatestOrder - leftLatestOrder;
+    });
 }
 
 function PrintableBalanceReport({ customer }: { customer: PrintableCustomer }) {
@@ -479,7 +559,10 @@ function PrintableBalanceReport({ customer }: { customer: PrintableCustomer }) {
 export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalancesWorkbenchProps) {
   const [orders, setOrders] = useState(initialOrders);
   const [search, setSearch] = useState("");
+  const [balanceFilter, setBalanceFilter] = useState<BalanceFilter>("pending");
   const [arrivalFilter, setArrivalFilter] = useState<ArrivalFilter>("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
   const [expandedCustomerKey, setExpandedCustomerKey] = useState<string | null>(null);
   const [printCustomer, setPrintCustomer] = useState<PrintableCustomer | null>(null);
   const [printingCustomerKey, setPrintingCustomerKey] = useState<string | null>(null);
@@ -533,15 +616,22 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
     };
   }, []);
 
-  const allCustomers = useMemo(() => groupPendingCustomers(orders), [orders]);
+  const allCustomers = useMemo(() => groupCustomers(orders), [orders]);
+  const pendingCustomers = useMemo(
+    () => groupCustomers(filterOrdersByBalance(orders, "pending")),
+    [orders]
+  );
   const customers = useMemo(
-    () => groupPendingCustomers(filterOrdersByArrival(orders, arrivalFilter)),
-    [arrivalFilter, orders]
+    () =>
+      groupCustomers(
+        filterReportOrders(orders, balanceFilter, arrivalFilter, dateFrom, dateTo)
+      ),
+    [arrivalFilter, balanceFilter, dateFrom, dateTo, orders]
   );
   const generalPaymentCustomer = useMemo(
     () =>
-      allCustomers.find((customer) => customer.key === generalPaymentCustomerKey) ?? null,
-    [allCustomers, generalPaymentCustomerKey]
+      pendingCustomers.find((customer) => customer.key === generalPaymentCustomerKey) ?? null,
+    [generalPaymentCustomerKey, pendingCustomers]
   );
   const generalPaymentPreview = useMemo(() => {
     if (!generalPaymentCustomer) {
@@ -600,12 +690,14 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
     () =>
       customers.reduce(
         (totals, customer) => {
+          totals.totalCop += customer.totalCop;
+          totals.paidCop += customer.paidCop;
           totals.pendingCop += customer.pendingCop;
           totals.orders += customer.orders.length;
           totals.units += customer.totalUnits;
           return totals;
         },
-        { pendingCop: 0, orders: 0, units: 0 }
+        { totalCop: 0, paidCop: 0, pendingCop: 0, orders: 0, units: 0 }
       ),
     [customers]
   );
@@ -626,6 +718,12 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
     setGeneralPaymentAmountCop(0);
     setGeneralPaymentNote("");
     setGeneralPaymentError("");
+  }
+
+  function resetReportInteraction() {
+    setExpandedCustomerKey(null);
+    setSelectedItemsByCustomer({});
+    setMessageCopyStatus(null);
   }
 
   function closeGeneralPayment() {
@@ -809,10 +907,9 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
 
       if (latestOrders) {
         setOrders(latestOrders);
-        customer =
-          groupPendingCustomers(filterOrdersByArrival(latestOrders, arrivalFilter)).find(
-            (candidate) => candidate.key === customerKey
-          ) ?? null;
+        customer = groupCustomers(
+          filterReportOrders(latestOrders, balanceFilter, arrivalFilter, dateFrom, dateTo)
+        ).find((candidate) => candidate.key === customerKey) ?? null;
       }
 
       if (!customer) {
@@ -849,56 +946,110 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
       <div className="ops-page-header">
         <div>
           <p className="ops-kicker">Informes</p>
-          <h1>Saldos pendientes</h1>
+          <h1>Estados de cuenta</h1>
           <p className="balances-page-description">
-            Personas con cartera pendiente y detalle de los productos comprados.
+            Consulta pedidos pendientes o pagados, selecciona productos y prepara el PDF del cliente.
           </p>
         </div>
       </div>
 
       <section className="ops-stat-grid reports-stat-grid" aria-label="Resumen de cartera">
         <article className="ops-stat-card balances-highlight-card">
-          <span>Total por cobrar</span>
+          <span>Total comprado</span>
+          <strong>{formatCop(summary.totalCop)}</strong>
+        </article>
+        <article className="ops-stat-card">
+          <span>Total pagado</span>
+          <strong>{formatCop(summary.paidCop)}</strong>
+        </article>
+        <article className="ops-stat-card">
+          <span>Saldo pendiente</span>
           <strong>{formatCop(summary.pendingCop)}</strong>
         </article>
         <article className="ops-stat-card">
-          <span>Personas con saldo</span>
-          <strong>{numberFormatter.format(customers.length)}</strong>
-        </article>
-        <article className="ops-stat-card">
-          <span>Pedidos pendientes</span>
+          <span>Pedidos incluidos</span>
           <strong>{numberFormatter.format(summary.orders)}</strong>
-        </article>
-        <article className="ops-stat-card">
-          <span>Productos vendidos</span>
-          <strong>{numberFormatter.format(summary.units)}</strong>
         </article>
       </section>
 
       <section className="ops-card ops-table-card balances-section">
         <div className="ops-card__header balances-section-header">
           <div>
-            <h2>Cartera por persona</h2>
+            <h2>Pedidos por persona</h2>
             <span>
-              {arrivalFilter === "arrived"
-                ? "Solo pedidos con llegada a Colombia registrada"
-                : "Ordenada de mayor a menor saldo"}
+              {balanceFilter === "pending"
+                ? "Pedidos con saldo pendiente"
+                : balanceFilter === "paid"
+                  ? "Pedidos pagados"
+                  : "Historial completo de pedidos"}
             </span>
           </div>
-          <label className="balances-arrival-filter">
-            <span>Estado del pedido</span>
-            <select
-              value={arrivalFilter}
-              onChange={(event) => {
-                setArrivalFilter(event.target.value as ArrivalFilter);
-                setExpandedCustomerKey(null);
-                setMessageCopyStatus(null);
-              }}
-            >
-              <option value="all">Todos los saldos</option>
-              <option value="arrived">Llegados a Colombia</option>
-            </select>
-          </label>
+          <div className="balances-report-filters">
+            <label className="balances-arrival-filter">
+              <span>Estado de pago</span>
+              <select
+                value={balanceFilter}
+                onChange={(event) => {
+                  setBalanceFilter(event.target.value as BalanceFilter);
+                  resetReportInteraction();
+                }}
+              >
+                <option value="pending">Con saldo</option>
+                <option value="paid">Pagados</option>
+                <option value="all">Todos</option>
+              </select>
+            </label>
+            <label className="balances-arrival-filter">
+              <span>Llegada</span>
+              <select
+                value={arrivalFilter}
+                onChange={(event) => {
+                  setArrivalFilter(event.target.value as ArrivalFilter);
+                  resetReportInteraction();
+                }}
+              >
+                <option value="all">Cualquier estado</option>
+                <option value="arrived">Llegados a Colombia</option>
+              </select>
+            </label>
+            <label className="balances-arrival-filter">
+              <span>Desde</span>
+              <input
+                type="date"
+                value={dateFrom}
+                max={dateTo || undefined}
+                onChange={(event) => {
+                  setDateFrom(event.target.value);
+                  resetReportInteraction();
+                }}
+              />
+            </label>
+            <label className="balances-arrival-filter">
+              <span>Hasta</span>
+              <input
+                type="date"
+                value={dateTo}
+                min={dateFrom || undefined}
+                onChange={(event) => {
+                  setDateTo(event.target.value);
+                  resetReportInteraction();
+                }}
+              />
+            </label>
+            {dateFrom || dateTo ? (
+              <button
+                type="button"
+                className="balances-filter-clear"
+                onClick={() => {
+                  setDateFrom("");
+                  setDateTo("");
+                  resetReportInteraction();
+                }}
+              >
+                Limpiar fechas
+              </button>
+            ) : null}
+          </div>
         </div>
         <ListSearch
           value={search}
@@ -1003,7 +1154,7 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
                             <div className="reports-inline-detail balances-inline-detail">
                               <header className="balances-detail-header">
                                 <div>
-                                  <span>Detalle de cartera</span>
+                                  <span>Historial de pedidos</span>
                                   <h2>{customer.name}</h2>
                                   <p>
                                     {[customer.phone, customer.email, customer.city]
@@ -1026,17 +1177,29 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
                                   </label>
                                 </div>
                                 <div className="balances-detail-actions">
-                                  <div className="balances-detail-total">
-                                    <span>Saldo seleccionado</span>
-                                    <strong>{formatCop(selectedReport?.pendingCop ?? 0)}</strong>
+                                  <div className="balances-detail-totals">
+                                    <div className="balances-detail-total">
+                                      <span>Total seleccionado</span>
+                                      <strong>{formatCop(selectedReport?.totalCop ?? 0)}</strong>
+                                    </div>
+                                    <div className="balances-detail-total">
+                                      <span>Pagado</span>
+                                      <strong>{formatCop(selectedReport?.paidCop ?? 0)}</strong>
+                                    </div>
+                                    <div className="balances-detail-total">
+                                      <span>Pendiente</span>
+                                      <strong>{formatCop(selectedReport?.pendingCop ?? 0)}</strong>
+                                    </div>
                                   </div>
-                                  <button
-                                    type="button"
-                                    className="ops-button ops-button--primary"
-                                    onClick={() => openGeneralPayment(customer.key)}
-                                  >
-                                    Registrar abono general
-                                  </button>
+                                  {customer.pendingCop > 0 ? (
+                                    <button
+                                      type="button"
+                                      className="ops-button ops-button--primary"
+                                      onClick={() => openGeneralPayment(customer.key)}
+                                    >
+                                      Registrar abono general
+                                    </button>
+                                  ) : null}
                                   <button
                                     type="button"
                                     className="ops-button"
@@ -1127,9 +1290,18 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
                                             </small>
                                           </div>
                                         </div>
-                                        <span className={`ops-status ops-status--${order.statusCode}`}>
-                                          {order.statusLabel}
-                                        </span>
+                                        <div className="balances-order-badges">
+                                          <span className={`ops-status ops-status--${order.statusCode}`}>
+                                            {order.statusLabel}
+                                          </span>
+                                          <span
+                                            className={`balances-payment-state ${
+                                              pendingCop > 0 ? "is-pending" : "is-paid"
+                                            }`}
+                                          >
+                                            {pendingCop > 0 ? "Con saldo" : "Pagado"}
+                                          </span>
+                                        </div>
                                       </div>
 
                                       <div className="balances-order-summary" aria-label={`Resumen de ${order.id}`}>
@@ -1234,16 +1406,22 @@ export function PendingBalancesWorkbench({ orders: initialOrders }: PendingBalan
             <h2>
               {customers.length
                 ? "No encontramos coincidencias"
-                : arrivalFilter === "arrived"
-                  ? "No hay saldos de pedidos llegados"
-                  : "No hay saldos pendientes"}
+                : balanceFilter === "paid"
+                  ? "No hay pedidos pagados"
+                  : balanceFilter === "all"
+                    ? "No hay pedidos en este periodo"
+                    : "No hay saldos pendientes"}
             </h2>
             <p>
               {customers.length
                 ? "Prueba buscando por otro nombre, pedido o producto."
-                : arrivalFilter === "arrived"
-                  ? "No hay pedidos con llegada registrada y saldo pendiente."
-                  : "Todos los pedidos registrados se encuentran pagados."}
+                : dateFrom || dateTo
+                  ? "Prueba ampliando el rango de fechas seleccionado."
+                  : balanceFilter === "paid"
+                    ? "Todavia no hay pedidos completamente pagados."
+                    : balanceFilter === "all"
+                      ? "Todavia no hay pedidos registrados."
+                      : "Todos los pedidos registrados se encuentran pagados."}
             </p>
           </div>
         )}
